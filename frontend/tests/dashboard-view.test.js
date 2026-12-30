@@ -1,0 +1,146 @@
+import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
+import { mount, flushPromises } from '@vue/test-utils'
+import { setActivePinia, createPinia } from 'pinia'
+import DashboardView from '../src/presentation/views/DashboardView.vue'
+import { useOrdersStore } from '../src/presentation/stores/orders.js'
+import { orderApi } from '../src/infrastructure/OrderApi.js'
+
+vi.mock('../src/infrastructure/OrderApi.js', () => ({
+  orderApi: { list: vi.fn(), create: vi.fn(), updateStatus: vi.fn(), edit: vi.fn(), remove: vi.fn() }
+}))
+
+const order = (id, productName, status = 'Pending') =>
+  ({ id, productName, quantity: 10, status, dueDate: '2027-01-20' })
+let pinia, store
+beforeEach(() => {
+  vi.clearAllMocks()
+  pinia = createPinia(); setActivePinia(pinia)
+  store = useOrdersStore()
+  orderApi.list.mockResolvedValue({ items: [], total: 0 })
+  orderApi.create.mockResolvedValue({}); orderApi.updateStatus.mockResolvedValue({})
+  orderApi.edit.mockResolvedValue({}); orderApi.remove.mockResolvedValue(null)
+})
+afterEach(() => { vi.unstubAllGlobals() })
+const mountView = () => mount(DashboardView, { global: { plugins: [pinia] } })
+
+describe('DashboardView', () => {
+  it('fetches on mount and renders table columns and rows', async () => {
+    orderApi.list.mockResolvedValue({ items: [order('abcdef123456', 'Widget A'), order('xyz987654321', 'Gear', 'Completed')], total: 2 })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(orderApi.list).toHaveBeenCalledTimes(1)
+    for (const col of ['Order ID', 'Product Name', 'Quantity', 'Status', 'Due Date', 'Actions'])
+      expect(wrapper.text()).toContain(col)
+    expect(wrapper.text()).toContain('abcdef12')
+    expect(wrapper.text()).toContain('Widget A')
+    expect(wrapper.text()).toContain('Completed')
+    expect(wrapper.text()).toContain('Page 1 of 1 (2 orders)')
+  })
+  it('shows the empty state when there are no orders', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('No production orders found.')
+  })
+  it('shows loading state while fetching', async () => {
+    let resolveList
+    orderApi.list.mockReturnValue(new Promise(r => { resolveList = r }))
+    const wrapper = mountView()
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).toContain('Loading orders...')
+    resolveList({ items: [], total: 0 })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Loading orders...')
+  })
+  it('shows the store error as an alert', async () => {
+    orderApi.list.mockRejectedValue(new Error('Network down'))
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('[role=alert]').text()).toBe('Network down')
+  })
+  it('creates an order through the form', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-testid=product-name]').setValue('New Part')
+    await wrapper.get('[data-testid=quantity]').setValue(5)
+    await wrapper.get('[data-testid=due-date]').setValue('2027-02-01')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(orderApi.create).toHaveBeenCalledWith({ productName: 'New Part', quantity: 5, dueDate: '2027-02-01' })
+    expect(orderApi.list).toHaveBeenCalledTimes(2)
+  })
+  it('advances status, and hides the button once Completed', async () => {
+    orderApi.list.mockResolvedValue({ items: [order('a1', 'Widget'), order('b2', 'Gear', 'Completed')], total: 2 })
+    const wrapper = mountView()
+    await flushPromises()
+    const advance = wrapper.findAll('button').filter(b => b.text() === 'Advance status')
+    expect(advance).toHaveLength(1)
+    await advance[0].trigger('click')
+    await flushPromises()
+    expect(orderApi.updateStatus).toHaveBeenCalledWith('a1', 'In Progress')
+  })
+  it('edits an order through the prefilled form and can cancel', async () => {
+    orderApi.list.mockResolvedValue({ items: [order('a1', 'Widget')], total: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text() === 'Edit').trigger('click')
+    expect(wrapper.text()).toContain('Edit order')
+    expect(wrapper.get('[data-testid=product-name]').element.value).toBe('Widget')
+    await wrapper.get('[data-testid=quantity]').setValue(99)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(orderApi.edit).toHaveBeenCalledWith('a1', { productName: 'Widget', quantity: 99, dueDate: '2027-01-20' })
+    expect(wrapper.text()).toContain('New production order')
+    await wrapper.findAll('button').find(b => b.text() === 'Edit').trigger('click')
+    await wrapper.findAll('button').find(b => b.text() === 'Cancel').trigger('click')
+    expect(wrapper.text()).toContain('New production order')
+  })
+  it('deletes only after confirmation', async () => {
+    orderApi.list.mockResolvedValue({ items: [order('a1', 'Widget')], total: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    vi.stubGlobal('confirm', vi.fn(() => false))
+    await wrapper.findAll('button').find(b => b.text() === 'Delete').trigger('click')
+    await flushPromises()
+    expect(orderApi.remove).not.toHaveBeenCalled()
+    vi.stubGlobal('confirm', vi.fn(() => true))
+    await wrapper.findAll('button').find(b => b.text() === 'Delete').trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledWith('Delete order for Widget?')
+    expect(orderApi.remove).toHaveBeenCalledWith('a1')
+  })
+  it('search, status, sort and direction reset to page 1 and refetch', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    store.page = 3
+    const selects = wrapper.findAll('select')
+    await wrapper.get('input[placeholder="Product name or Order ID"]').setValue('Wid')
+    expect(store.page).toBe(1)
+    expect(orderApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ search: 'Wid', page: 1 }))
+    store.page = 3
+    await selects[0].setValue('Pending')
+    expect(store.page).toBe(1)
+    expect(orderApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'Pending' }))
+    await selects[1].setValue('quantity')
+    expect(orderApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ sort: 'quantity' }))
+    await selects[2].setValue('desc')
+    expect(orderApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ order: 'desc' }))
+  })
+  it('paginates with previous and next, disabling at the ends', async () => {
+    orderApi.list.mockResolvedValue({ items: [order('a1', 'Widget')], total: 25 })
+    const wrapper = mountView()
+    await flushPromises()
+    const prev = () => wrapper.findAll('button').find(b => b.text() === 'Previous')
+    const next = () => wrapper.findAll('button').find(b => b.text() === 'Next')
+    expect(wrapper.text()).toContain('Page 1 of 3 (25 orders)')
+    expect(prev().element.disabled).toBe(true)
+    expect(next().element.disabled).toBe(false)
+    await next().trigger('click'); await flushPromises()
+    expect(store.page).toBe(2)
+    expect(orderApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2 }))
+    await next().trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('Page 3 of 3')
+    expect(next().element.disabled).toBe(true)
+    await prev().trigger('click'); await flushPromises()
+    expect(store.page).toBe(2)
+  })
+})
