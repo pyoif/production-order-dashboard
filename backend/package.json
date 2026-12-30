@@ -1,0 +1,1 @@
+{"name":"production-order-dashboard-backend","version":"1.0.0","type":"module","scripts":{"start":"node src/presentation/server.js","test":"vitest run"},"dependencies":{"cors":"^2.8.5","express":"^4.21.2"},"devDependencies":{"supertest":"^7.0.0","vitest":"^3.0.0"}}
